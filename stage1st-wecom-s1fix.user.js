@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Stage1st 企业微信主题
 // @namespace    https://stage1st.com/
-// @version      0.2.11
+// @version      0.2.13
 // @description  将 Stage1st (S1) 论坛界面切换为企业微信 5.x 桌面端风格，支持浅色/深色/跟随系统、伪装模式与原站互动。
 // @match        *://stage1st.com/*
 // @match        *://*.stage1st.com/*
@@ -14,7 +14,7 @@
 
 (() => {
   "use strict";
-  const SCRIPT_VERSION = "0.2.11";
+  const SCRIPT_VERSION = "0.2.13";
 
   /* === src/config.js === */
   const STYLE_ID = "s1-wecom-theme";
@@ -2290,6 +2290,39 @@
   }
 
   /* === src/api.js === */
+
+  /** Element ids that only the Alibaba Cloud ESA challenge document renders. */
+  const ESA_CHALLENGE_IDS = ["captcha-element", "renderData", "traceid"];
+
+  /**
+   * Whether an HTML payload is the CDN's human-verification page instead of the site.
+   * The challenge document ships a slider widget and a `requestInfo` blob, while real
+   * S1 pages never contain either.
+   * @param html - raw response body or document markup.
+   * @returns true when the payload is the verification page.
+   */
+  function looksLikeEsaChallenge(html) {
+    const s = String(html || "");
+    if (!s) return false;
+    if (s.includes("滑动验证页面")) return true;
+    return s.includes("requestInfo = {") && s.includes("captcha");
+  }
+
+  /**
+   * Cheap DOM check for a challenge page the browser rendered by itself.
+   * @returns true when the current document is the verification page.
+   */
+  function isEsaChallengeDocument() {
+    try {
+      if (ESA_CHALLENGE_IDS.some((id) => document.getElementById(id))) return true;
+      const title = String(document.title || "");
+      if (title.includes("滑动验证") || title === "Verification") return true;
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
@@ -2301,7 +2334,8 @@
     maxConcurrency = 2,
     maxRetries = 2,
     retryBaseDelayMs = 600,
-    storage = typeof localStorage !== "undefined" ? localStorage : null
+    storage = typeof localStorage !== "undefined" ? localStorage : null,
+    onSecurityChallenge = null
   } = {}) {
     const ttlCache = new Map();
     const inFlight = new Map();
@@ -2333,6 +2367,25 @@
       if (next) next();
     }
 
+    /**
+     * Abort the current call and hand control to the verification flow.
+     * @param url - request url that was answered by the challenge page.
+     * @throws always, with `securityChallenge` set on the error.
+     */
+    function reportSecurityChallenge(url) {
+      if (typeof onSecurityChallenge === "function") {
+        try {
+          onSecurityChallenge({ url: String(url || "") });
+        } catch {
+          /* the callback must never break the failing request */
+        }
+      }
+      const err = new Error("需要完成人机验证");
+      err.securityChallenge = true;
+      err.url = String(url || "");
+      throw err;
+    }
+
     async function requestRaw(relPath, options = {}) {
       if (!fetchImpl) throw new Error("fetch is unavailable");
       const url = resolveUrl(relPath);
@@ -2347,6 +2400,11 @@
           });
         } finally {
           releaseSlot();
+        }
+        // The CDN answers challenged requests with 200 + the slider page and this
+        // error header, so status alone cannot tell them apart.
+        if (String(res.headers.get("x-tengine-error") || "").toLowerCase().includes("http_security_level")) {
+          reportSecurityChallenge(url);
         }
         if ((res.status === 503 || res.status === 429) && attempt < maxRetries) {
           attempt += 1;
@@ -2371,6 +2429,7 @@
       try {
         return JSON.parse(text);
       } catch {
+        if (looksLikeEsaChallenge(text)) reportSecurityChallenge(res.url);
         const err = new Error("Invalid JSON response");
         err.status = res.status;
         err.bodyPreview = text.slice(0, 120);
@@ -2380,7 +2439,9 @@
 
     async function fetchText(relPath, options = {}) {
       const res = await requestRaw(relPath, options);
-      return await res.text();
+      const text = await res.text();
+      if (looksLikeEsaChallenge(text)) reportSecurityChallenge(res.url);
+      return text;
     }
 
     async function cached(key, ttlMs, loader, { force = false } = {}) {
@@ -6577,7 +6638,7 @@
     if (typeof window === "undefined" || typeof document === "undefined") return;
     if (window.self !== window.top) return;
 
-    const api = createStage1stApi();
+    const api = createStage1stApi({ onSecurityChallenge: () => reportSecurityChallenge() });
     const isLiveHost = /(?:^|\.)(?:stage1st|saraba1st)\.com$/i.test(location.hostname);
     const initialHref = location.href;
     const initialRoute = parseStage1stRoute(location.pathname, location.search);
@@ -9946,7 +10007,160 @@
       restartPollTimers();
     }
 
+    const VERIFY_FLAG_KEY = "s1w-esa-verify";
+    const VERIFY_RETURN_KEY = "s1w-esa-return";
+    const VERIFY_AT_KEY = "s1w-esa-verify-at";
+    const VERIFY_VIEW_KEY = "s1w-esa-prev-view";
+    let verificationTimer = null;
+    let verificationNoticeEl = null;
+
+    /**
+     * Remember the view the user had before the challenge interrupted them. Handling a
+     * slider usually means switching to the native page by hand, which persists
+     * "native" into storage and would otherwise survive verification and hide the
+     * shell for good.
+     */
+    function rememberViewBeforeVerification() {
+      try {
+        if (sessionStorage.getItem(VERIFY_VIEW_KEY) === null) {
+          sessionStorage.setItem(VERIFY_VIEW_KEY, state.viewMode === "native" ? "native" : "im");
+        }
+      } catch {
+        /* ignore private-mode storage errors */
+      }
+    }
+
+    /**
+     * Put the remembered view back after the challenge passed.
+     * @returns true when a remembered view existed and was applied.
+     */
+    function restoreViewAfterVerification() {
+      let prev = null;
+      try {
+        prev = sessionStorage.getItem(VERIFY_VIEW_KEY);
+        if (prev !== null) sessionStorage.removeItem(VERIFY_VIEW_KEY);
+      } catch {
+        /* ignore private-mode storage errors */
+      }
+      if (prev === null) return false;
+      state.viewMode = prev === "native" ? "native" : "im";
+      writeStorage(STORAGE_KEYS.viewMode, state.viewMode);
+      return true;
+    }
+
+    /**
+     * Show the fixed hint that explains why the native page is visible.
+     * @param text - message to display.
+     */
+    function showVerificationNotice(text) {
+      if (!document.body) return;
+      if (!verificationNoticeEl || !verificationNoticeEl.isConnected) {
+        verificationNoticeEl = document.createElement("div");
+        verificationNoticeEl.id = "s1w-verify-notice";
+        verificationNoticeEl.style.cssText = [
+          "position:fixed", "left:50%", "top:14px", "transform:translateX(-50%)",
+          "z-index:2147483647", "max-width:min(600px,92vw)", "padding:10px 16px",
+          "border-radius:10px", "background:#1F2329", "color:#fff",
+          "font:13px/1.55 -apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif",
+          "box-shadow:0 8px 28px rgba(0,0,0,.3)"
+        ].join(";");
+        document.body.appendChild(verificationNoticeEl);
+      }
+      verificationNoticeEl.textContent = text;
+    }
+
+    function stopVerificationGuard() {
+      if (verificationTimer) {
+        clearInterval(verificationTimer);
+        verificationTimer = null;
+      }
+      if (verificationNoticeEl && verificationNoticeEl.isConnected) verificationNoticeEl.remove();
+      verificationNoticeEl = null;
+    }
+
+    /**
+     * Poll a cheap page until the CDN stops answering with the challenge, then return
+     * to the page the user was on before verification interrupted them.
+     */
+    async function probeVerificationCleared() {
+      try {
+        const res = await fetch(`${BASE_PATH}forum.php?mod=guide`, { credentials: "include", cache: "no-store" });
+        if (String(res.headers.get("x-tengine-error") || "").toLowerCase().includes("http_security_level")) return;
+        const text = await res.text();
+        if (looksLikeEsaChallenge(text)) return;
+        stopVerificationGuard();
+        restoreViewAfterVerification();
+        let back = "";
+        try {
+          back = sessionStorage.getItem(VERIFY_RETURN_KEY) || "";
+          sessionStorage.removeItem(VERIFY_RETURN_KEY);
+          sessionStorage.removeItem(VERIFY_FLAG_KEY);
+        } catch {
+          /* ignore private-mode storage errors */
+        }
+        showVerificationNotice("验证已通过，正在恢复企微界面…");
+        if (back) location.replace(back);
+        else location.reload();
+      } catch {
+        /* transient network error: keep waiting */
+      }
+    }
+
+    /**
+     * Hand the document to the user: unlock the native page so the slider stays
+     * visible and interactive, and keep the shell out of the way until it passes.
+     */
+    function enterVerificationGuard() {
+      rememberViewBeforeVerification();
+      try {
+        document.documentElement.classList.add(ROOT_CLASS);
+        document.documentElement.classList.remove(LOCK_CLASS);
+      } catch {
+        /* ignore */
+      }
+      showVerificationNotice("S1 需要人机验证：请在页面中完成滑条验证，通过后会自动回到企微界面。");
+      if (!verificationTimer) {
+        verificationTimer = setInterval(probeVerificationCleared, 2200);
+        setTimeout(probeVerificationCleared, 1200);
+      }
+    }
+
+    /**
+     * Called by the api layer when a request was answered with the challenge page.
+     * Remembers where to return and reloads once so the browser itself renders the
+     * slider; repeated hits inside the throttle window do not reload again.
+     */
+    function reportSecurityChallenge() {
+      rememberViewBeforeVerification();
+      let lastAt = 0;
+      let reload = true;
+      try {
+        lastAt = Number(sessionStorage.getItem(VERIFY_AT_KEY) || 0);
+        sessionStorage.setItem(VERIFY_FLAG_KEY, "1");
+        sessionStorage.setItem(VERIFY_RETURN_KEY, location.href);
+        sessionStorage.setItem(VERIFY_AT_KEY, String(Date.now()));
+      } catch {
+        reload = false;
+      }
+      enterVerificationGuard();
+      if (reload && Date.now() - lastAt > 8000) setTimeout(() => location.reload(), 400);
+    }
+
     async function mount() {
+      // A challenged page load must never be hidden behind the shell: the slider is
+      // part of that document and only the user can pass it.
+      if (isEsaChallengeDocument()) {
+        enterVerificationGuard();
+        return;
+      }
+      try {
+        sessionStorage.removeItem(VERIFY_FLAG_KEY);
+      } catch {
+        /* ignore */
+      }
+      // The CDN may have reloaded straight into the real page (it appends a token to
+      // the url), so the poller never runs: put the pre-challenge view back here.
+      restoreViewAfterVerification();
       injectStyle();
       applyThemeAndLock();
       if (!document.body) return;
