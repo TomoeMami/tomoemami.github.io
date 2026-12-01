@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Stage1st 企业微信主题
 // @namespace    https://stage1st.com/
-// @version      0.2.16
+// @version      0.2.17
 // @description  将 Stage1st (S1) 论坛界面切换为企业微信 5.x 桌面端风格，支持浅色/深色/跟随系统、伪装模式与原站互动。
 // @match        *://stage1st.com/*
 // @match        *://*.stage1st.com/*
@@ -14,7 +14,7 @@
 
 (() => {
   "use strict";
-  const SCRIPT_VERSION = "0.2.16";
+  const SCRIPT_VERSION = "0.2.17";
 
   /* === src/config.js === */
   const STYLE_ID = "s1-wecom-theme";
@@ -46,6 +46,7 @@
     noImageMode: "s1-wecom-no-image",
     hideChatAvatar: "s1-wecom-hide-chat-avatar",
     hideTail: "s1-wecom-hide-tail",
+    enterToSend: "s1-wecom-enter-send",
     pinnedThreads: "s1-wecom-pinned-threads",
     pollConfig: "s1-wecom-poll-config",
     savedAccounts: "s1-wecom-accounts",
@@ -5695,6 +5696,7 @@
               <button type="button" class="s1w-menu-item" data-menu-action="tags-manager"><span>用户标签</span></button>
               <button type="button" class="s1w-menu-item" data-menu-action="app-login"><span>App 接口登录</span><span data-app-login-state>${state.appSid ? "已登录" : "未配置"}</span></button>
               <button type="button" class="s1w-menu-item" data-menu-action="toggle-hide-tail"><span>隐藏小尾巴</span><span data-hide-tail-state>${state.hideTail !== false ? "开" : "关"}</span></button>
+              <button type="button" class="s1w-menu-item" data-menu-action="toggle-enter-send" title="开：Enter 发送、Shift+Enter 换行；关：Ctrl/⌘+Enter 发送、Enter 换行"><span>Enter 键直接发送</span><span data-enter-send-state>${state.enterToSend ? "开" : "关"}</span></button>
               <button type="button" class="s1w-menu-item" data-menu-action="native-view"><span>切回原版页面</span></button>
             </div>
           </div>
@@ -5784,7 +5786,7 @@
               </div>
               <button type="button" class="s1w-icon-btn" data-composer-tool="chat-records" title="查找聊天记录">${ICONS.chatSearch}</button>
             </div>
-            <textarea class="s1w-textarea" placeholder="输入回复，Enter 发送，Shift+Enter 换行"></textarea>
+            <textarea class="s1w-textarea" placeholder="输入回复，Ctrl+Enter 发送，Enter 换行"></textarea>
             <div class="s1w-bbcode-preview" hidden></div>
             <div class="s1w-composer-bottom">
               <span class="s1w-composer-status"></span>
@@ -6675,6 +6677,7 @@
       noImageMode: readStorage(STORAGE_KEYS.noImageMode, "0") === "1",
       hideChatAvatar: readStorage(STORAGE_KEYS.hideChatAvatar, "0") === "1",
       hideTail: readStorage(STORAGE_KEYS.hideTail, "1") !== "0",
+      enterToSend: readStorage(STORAGE_KEYS.enterToSend, "0") === "1",
       pinnedThreads: readPinnedThreads(),
       floatingTids: new Set(),
       pollConfig: readPollConfig(),
@@ -7002,9 +7005,10 @@
       }
       if (textarea) {
         textarea.disabled = false;
-        textarea.placeholder = state.editTarget
-          ? "修改回帖内容，Enter 确认，Shift+Enter 换行"
-          : "输入回复，Enter 发送，Shift+Enter 换行";
+        const sendKey = state.enterToSend ? "Enter" : "Ctrl+Enter";
+        const newlineKey = state.enterToSend ? "Shift+Enter" : "Enter";
+        const action = state.editTarget ? "确认" : "发送";
+        textarea.placeholder = `${state.editTarget ? "修改回帖内容" : "输入回复"}，${sendKey} ${action}，${newlineKey} 换行`;
       }
       if (sendBtn) {
         sendBtn.disabled = false;
@@ -9704,6 +9708,13 @@
             const s = rootEl.querySelector("[data-chat-avatar-state]");
             if (s) s.textContent = state.hideChatAvatar ? "开" : "关";
             renderChatOnly({ preserveScroll: true });
+          } else if (act === "toggle-enter-send") {
+            state.enterToSend = !state.enterToSend;
+            writeStorage(STORAGE_KEYS.enterToSend, state.enterToSend ? "1" : "0");
+            const s = rootEl.querySelector("[data-enter-send-state]");
+            if (s) s.textContent = state.enterToSend ? "开" : "关";
+            updateComposerStatus();
+            showToast(state.enterToSend ? "已改为 Enter 发送（Shift+Enter 换行）" : "已改为 Ctrl+Enter 发送（Enter 换行）");
           }
           railMenu?.setAttribute("hidden", "");
           chatMenu?.setAttribute("hidden", "");
@@ -9867,10 +9878,18 @@
       });
 
       rootEl.addEventListener("keydown", (e) => {
-        if (e.target.matches(".s1w-textarea") && e.key === "Enter" && !e.shiftKey) {
-          e.preventDefault();
-          submitReply();
-        } else if (e.target.matches(".s1w-pager-input") && state.activeThread) {
+        if (e.target.matches(".s1w-textarea") && e.key === "Enter") {
+          // 输入法组字时的回车只用于确认候选词，不能当作发送
+          if (e.isComposing || e.keyCode === 229) return;
+          // 默认 Ctrl/⌘+Enter 发送、Enter 换行；开启“Enter 键直接发送”后 Enter 发送、Shift+Enter 换行
+          const withModifier = e.ctrlKey || e.metaKey;
+          if (withModifier || (state.enterToSend && !e.shiftKey)) {
+            e.preventDefault();
+            submitReply();
+          }
+          return;
+        }
+        if (e.target.matches(".s1w-pager-input") && state.activeThread) {
           const cur = threadPagerCur();
           const max = Math.max(cur, threadPagerMax());
           if (e.key === "Enter") {
