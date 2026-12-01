@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Stage1st 企业微信主题
 // @namespace    https://stage1st.com/
-// @version      0.2.13
+// @version      0.2.16
 // @description  将 Stage1st (S1) 论坛界面切换为企业微信 5.x 桌面端风格，支持浅色/深色/跟随系统、伪装模式与原站互动。
 // @match        *://stage1st.com/*
 // @match        *://*.stage1st.com/*
@@ -14,7 +14,7 @@
 
 (() => {
   "use strict";
-  const SCRIPT_VERSION = "0.2.13";
+  const SCRIPT_VERSION = "0.2.16";
 
   /* === src/config.js === */
   const STYLE_ID = "s1-wecom-theme";
@@ -348,7 +348,12 @@
     const map = readLastReadMap(storage);
     const prev = map[key] || {};
     const next = {
-      replies: entry.replies !== undefined ? Number(entry.replies || 0) : Number(prev.replies || 0),
+      replies: (() => {
+        const incoming = entry.replies !== undefined ? Number(entry.replies || 0) : Number(prev.replies || 0);
+        // Never store a smaller total than we already knew: one bad page-N fallback would
+        // otherwise keep the unread count above zero forever.
+        return Math.max(Number(prev.replies || 0) || 0, Number.isFinite(incoming) ? incoming : 0);
+      })(),
       page: entry.page !== undefined ? Math.max(1, Number(entry.page || 1)) : Math.max(1, Number(prev.page || 1)),
       pid: entry.pid !== undefined ? String(entry.pid || "") : String(prev.pid || ""),
       floor: entry.floor !== undefined ? Number(entry.floor || 0) : Number(prev.floor || 0),
@@ -1763,8 +1768,11 @@
 
     const poll = parsePollFromHtml(str);
     const op = posts[0] || {};
-    const repliesNum = replyCountMatch ? Number(replyCountMatch[1]) : Math.max(0, posts.length - 1);
-    const totalPagesFromReplies = Math.max(1, Math.ceil((repliesNum + 1) / POSTS_PER_PAGE));
+    // Only page 1 carries the thread's total reply count. On later pages
+    // `posts.length - 1` would just be "this page minus the first post", and that guess
+    // used to be persisted as the read marker, pinning the unread badge above zero.
+    const repliesNum = replyCountMatch ? Number(replyCountMatch[1]) : (pageHint > 1 ? null : Math.max(0, posts.length - 1));
+    const totalPagesFromReplies = repliesNum === null ? 1 : Math.max(1, Math.ceil((repliesNum + 1) / POSTS_PER_PAGE));
     return {
       thread: {
         tid: String(tidHint || ""),
@@ -5880,7 +5888,23 @@
         const active = tid && tid === String(state.activeTid);
         const displayTitle = item.subject;
         const lastRead = tid ? lastReadMap[tid] : null;
-        const unreadCount = tid && lastRead ? Math.max(0, Number(item.replies || 0) - Number(lastRead.replies || 0)) : 0;
+        // A stored reply total can be stale or under-counted, so also compare the last
+        // reply time with the time of our last read: once a thread is opened after its
+        // newest reply, the badge has to disappear.
+        const lastpostMs = Number(item.lastpostTs || 0) * 1000;
+        const readAt = Number(lastRead?.updatedAt || 0);
+        const alreadyRead = Boolean(lastRead) && lastpostMs > 0 && readAt >= lastpostMs;
+        const totalPosts = Number(item.replies || 0) + 1;
+        const lastFloor = Number(lastRead?.floor || 0);
+        let unreadCount = 0;
+        if (tid && lastRead && !alreadyRead) {
+          // The floor we stopped at is far more trustworthy than a stored reply total,
+          // which older builds could poison with a single-page fallback (badge stuck at
+          // 99+). Fall back to the reply difference only when no floor is known.
+          unreadCount = lastFloor > 0 && totalPosts > lastFloor
+            ? totalPosts - lastFloor
+            : Math.max(0, Number(item.replies || 0) - Number(lastRead.replies || 0));
+        }
         const showBadge = !hideUnread && unreadCount > 0;
         const badgeText = unreadCount > 99 ? "99+" : String(unreadCount);
         const isPinned = Boolean(tid && pinnedMap[tid]);
@@ -7735,7 +7759,25 @@
           state.activeThread = res.thread || null;
           state.posts = [];
         } else {
-          state.activeThread = res.thread;
+          // A page-N response may not know the thread's total (or may under-report it):
+          // keep the last known value so the read marker and the badge stay sane.
+          const mergedThread = { ...res.thread };
+          const prevThread = state.activeThread;
+          const sameThread = prevThread && String(prevThread.tid) === String(nextTid);
+          const prevReplies = sameThread ? Number(prevThread.replies || 0) : 0;
+          const incomingReplies = res.thread ? res.thread.replies : null;
+          const listRow = (state.listItems || []).find((row) => String(row.tid) === String(nextTid));
+          const listReplies = Number(listRow?.replies || 0);
+          if (incomingReplies === null || incomingReplies === undefined || prevReplies > Number(incomingReplies || 0)) {
+            // The board row carries the real total, so a thread opened from a list heals
+            // an already-poisoned read marker instead of inheriting it. The larger value
+            // wins so a later page can never shrink the total.
+            mergedThread.replies = Math.max(prevReplies, listReplies);
+          }
+          if (sameThread && Number(prevThread.totalPages || 1) > Number(mergedThread.totalPages || 1)) {
+            mergedThread.totalPages = Number(prevThread.totalPages || 1);
+          }
+          state.activeThread = mergedThread;
           // 自愈：个别帖子 API 的 replies 缺失、或回退到 HTML 解析时读不到分页，
           // totalPages 会被算成 1，导致翻页与末页一起失效。这里用回复数重算一次。
           if (state.activeThread && Number(state.activeThread.totalPages || 1) <= 1) {
